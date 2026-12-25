@@ -1,0 +1,9 @@
+{
+  "name": "jwangenda-rappels",
+  "main": "worker.js",
+  "compatibility_date": "2026-09-01",
+  "workers_dev": true,
+  "vars": { "SITE": "https://jwangenda.jwandji498.workers.dev/", "AUSSI": "https://jwandji498-beep.github.io/Jwangenda/" },
+  "durable_objects": { "bindings": [{ "name": "COFFRE", "class_name": "Coffre" }, { "name": "APPAREIL", "class_name": "Appareil" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Coffre", "Appareil"] }]
+}
