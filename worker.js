@@ -1,12 +1,16 @@
-/* Jwangenda, serveur de rappels.
-   Il ne connaît que deux choses : l'adresse de notification d'un appareil et des heures.
-   Ni nom, ni titre, ni compte. À l'heure dite, il envoie un signal vide ; c'est le téléphone qui affiche le texte. */
+/* Jwangenda, petit serveur. Trois services, et aucun ne lit ce qu'il garde :
+   1. les rappels : l'adresse de notification d'un appareil et des heures. À l'heure dite, un signal vide part ; c'est le téléphone qui affiche le texte.
+   2. la boîte : l'agenda d'une personne qui relie deux appareils, chiffré avant de partir. Le code qui l'ouvre ne vient jamais ici.
+   3. le groupe : les heures occupées de chaque membre, chiffrées elles aussi. */
 import { DurableObject } from 'cloudflare:workers';
 
-const MAX_HEURES = 100, HORIZON = 62 * 864e5, MAX_CORPS = 6000, RETARD_MAX = 30 * 6e4;
+const MAX_HEURES = 250, HORIZON = 62 * 864e5, MAX_CORPS = 6000, RETARD_MAX = 30 * 6e4;
 const HOTES = [/^fcm\.googleapis\.com$/, /^updates\.push\.services\.mozilla\.com$/, /^web\.push\.apple\.com$/, /^[a-z0-9-]+\.notify\.windows\.com$/];
 const b64 = x => btoa(String.fromCharCode(...new Uint8Array(x))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const texte64 = s => b64(new TextEncoder().encode(s));
+
+const MAX_PAQUET = 1500000, MAX_FICHE = 30000, MAX_MEMBRES = 40, JOUR = 864e5;
+const empreinte = async s => b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
 
 /* On n'écrit qu'aux vrais services de notification : le serveur ne peut pas servir à viser un autre site */
 function adresseValide(a, env) {
@@ -69,15 +73,74 @@ export class Appareil extends DurableObject {
   }
 }
 
+/* Pas plus de tant de demandes par minute sur le même objet */
+class Freine extends DurableObject {
+  trop(max) { const m = Math.floor(Date.now() / 6e4); if (this.min !== m) { this.min = m; this.nb = 0; } return ++this.nb > (this.env.HOTE_ESSAI ? 1e6 : max); }
+}
+
+/* L'agenda d'une personne, chiffré. « n » compte les versions : on ne remplace que celle qu'on a lue, sinon l'appareil relit et recommence */
+export class Boite extends Freine {
+  async lire(n) {
+    if (this.trop(120)) return { s: 429 }; const m = await this.ctx.storage.get('meta'); if (!m) return { s: 404 };
+    if (Date.now() - m.vu > 7 * JOUR) await this.ctx.storage.put('meta', { ...m, vu: Date.now() });
+    return m.n === n ? { s: 204, n } : { s: 200, n: m.n, x: await this.ctx.storage.get('x') };
+  }
+  async ecrire(n, jeton, x, court) {
+    if (this.trop(120)) return { s: 429 }; const j = await empreinte(jeton), m = await this.ctx.storage.get('meta');
+    if (m && m.j !== j) return { s: 403 }; if ((m ? m.n : 0) !== n) return { s: 409, n: m ? m.n : 0 };
+    await this.ctx.storage.put({ meta: { n: n + 1, j, vu: Date.now(), ...(court ? { court: 1 } : {}) }, x }); if (!m) await this.ctx.storage.setAlarm(Date.now() + (court ? 36e5 : 90 * JOUR)); return { s: 200, n: n + 1 };
+  }
+  async effacer(jeton) { const m = await this.ctx.storage.get('meta'); if (m && m.j !== await empreinte(jeton)) return { s: 403 }; await this.vider(); return { s: 200 }; }
+  async vider() { await this.ctx.storage.deleteAlarm(); await this.ctx.storage.deleteAll(); }
+  async alarm() { const m = await this.ctx.storage.get('meta'); if (!m || m.court || Date.now() - m.vu > 365 * JOUR) return this.vider(); await this.ctx.storage.setAlarm(Date.now() + 90 * JOUR); } // un an sans visite : effacé. Un mot de passage entre deux appareils (« court ») ne dure qu'une heure
+}
+
+/* Un groupe : une fiche chiffrée par membre. Chacun ne peut changer que la sienne */
+export class Groupe extends Freine {
+  async lire(v) {
+    if (this.trop(240)) return { s: 429 }; const n = await this.ctx.storage.get('v'); if (!n) return { s: 404 }; if (n === v) return { s: 204 };
+    const f = {}; (await this.ctx.storage.list({ prefix: 'f:' })).forEach((x, k) => { f[k.slice(2)] = { t: x.t, x: b64(x.x) }; }); return { s: 200, v: n, f };
+  }
+  async ecrire(qui, jeton, x) {
+    if (this.trop(240)) return { s: 429 }; const j = await empreinte(jeton), a = await this.ctx.storage.get('f:' + qui), n = await this.ctx.storage.get('v') || 0;
+    if (a && a.j !== j) return { s: 403 }; if (!a && (await this.ctx.storage.list({ prefix: 'f:' })).size >= MAX_MEMBRES) return { s: 409 }; const v = Math.max(n + 1, Date.now()); // jamais deux fois le même numéro, même si le groupe s'est vidé entre-temps
+    await this.ctx.storage.put({ ['f:' + qui]: { j, t: Date.now(), x }, v }); if (!n) await this.ctx.storage.setAlarm(Date.now() + 30 * JOUR); return { s: 200, v };
+  }
+  async quitter(qui, jeton) {
+    const a = await this.ctx.storage.get('f:' + qui); if (!a) return { s: 200 }; if (a.j !== await empreinte(jeton)) return { s: 403 };
+    await this.ctx.storage.delete('f:' + qui); return this.menage();
+  }
+  /* Plus personne, ou des gens qui ne viennent plus depuis trois mois : on ne garde rien pour rien */
+  async menage() {
+    const l = await this.ctx.storage.list({ prefix: 'f:' }), vieux = [...l].filter(([, x]) => Date.now() - x.t > 90 * JOUR).map(([k]) => k); if (vieux.length) await this.ctx.storage.delete(vieux);
+    if (l.size === vieux.length) { await this.ctx.storage.deleteAlarm(); await this.ctx.storage.deleteAll(); return { s: 200 }; } await this.ctx.storage.put('v', (await this.ctx.storage.get('v') || 0) + 1); return { s: 200 };
+  }
+  async alarm() { await this.menage(); if (await this.ctx.storage.get('v')) await this.ctx.storage.setAlarm(Date.now() + 30 * JOUR); }
+}
+
+/* Paquets chiffrés : le contenu ne fait que passer */
+async function paquets(req, env, chemin, tetes) {
+  const m = /^\/(boite|groupe)\/([0-9a-f]{32})(?:\/([0-9a-f]{16}))?$/.exec(chemin), dit = (s, o) => new Response(s === 204 ? null : JSON.stringify(o || {}), { status: s, headers: tetes }); if (!m) return dit(404, { erreur: 'introuvable' });
+  const boite = m[1] === 'boite', esp = boite ? env.BOITE : env.GROUPE, jeton = req.headers.get('X-Jeton') || '', q = new URL(req.url).searchParams, n = Math.max(0, parseInt(q.get('n') || '0', 10) || 0); if (!esp) return dit(501, { erreur: 'pas encore installé' });
+  if (boite ? m[3] : !m[3] !== (req.method === 'GET')) return dit(404, { erreur: 'introuvable' }); const o = esp.get(esp.idFromName(m[2]));
+  if (req.method === 'GET') { const r = await o.lire(n); return r.s !== 200 ? dit(r.s) : boite ? new Response(r.x, { headers: { ...tetes, 'Content-Type': 'application/octet-stream', 'X-N': String(r.n) } }) : dit(200, { v: r.v, f: r.f }); }
+  if (!/^[\w-]{32,64}$/.test(jeton)) return dit(403, { erreur: 'jeton' });
+  if (req.method === 'DELETE') return dit((boite ? await o.effacer(jeton) : await o.quitter(m[3], jeton)).s);
+  if (req.method !== 'PUT') return dit(405); const max = boite ? MAX_PAQUET : MAX_FICHE; if (+(req.headers.get('Content-Length') || 0) > max) return dit(413, { erreur: 'trop gros' });
+  const x = new Uint8Array(await req.arrayBuffer()); if (x.length > max) return dit(413, { erreur: 'trop gros' }); if (x.length < 30) return dit(400, { erreur: 'vide' });
+  const r = boite ? await o.ecrire(n, jeton, x, q.get('court') === '1') : await o.ecrire(m[3], jeton, x); return dit(r.s, { n: r.n, v: r.v });
+}
+
 export default {
   async fetch(req, env) {
     const sites = (env.SITE + ' ' + (env.AUSSI || '')).trim().split(/\s+/).map(x => new URL(x).origin), origine = req.headers.get('Origin'), chemin = new URL(req.url).pathname, permis = sites.includes(origine) || (env.HOTE_ESSAI && /^http:\/\/localhost:\d+$/.test(origine || ''));
-    const tetes = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Vary: 'Origin', ...(permis ? { 'Access-Control-Allow-Origin': origine, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400' } : {}) };
+    const tetes = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Vary: 'Origin', ...(permis ? { 'Access-Control-Allow-Origin': origine, 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE', 'Access-Control-Allow-Headers': 'Content-Type, X-Jeton', 'Access-Control-Expose-Headers': 'X-N', 'Access-Control-Max-Age': '86400' } : {}) };
     const rep = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: tetes });
     if (req.method === 'OPTIONS') return new Response(null, { status: permis ? 204 : 403, headers: tetes });
-    if (req.method === 'GET' && chemin === '/') return rep({ service: 'Rappels de Jwangenda', etat: 'ok' });
+    if (req.method === 'GET' && chemin === '/') return rep({ service: 'Rappels de Jwangenda', etat: 'ok', version: 2, services: env.BOITE && env.GROUPE ? ['rappels', 'boite', 'groupe'] : ['rappels'] });
     if (!permis) return rep({ erreur: 'origine' }, 403);
     try {
+      if (/^\/(boite|groupe)\//.test(chemin)) return await paquets(req, env, chemin, tetes);
       if (req.method === 'GET' && chemin === '/cle') return rep({ cle: await env.COFFRE.get(env.COFFRE.idFromName('cle')).publique() });
       if (req.method !== 'POST' || !['/rappels', '/oublier', '/essai'].includes(chemin)) return rep({ erreur: 'introuvable' }, 404);
       if (+(req.headers.get('Content-Length') || 0) > MAX_CORPS) return rep({ erreur: 'trop long' }, 413);
