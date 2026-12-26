@@ -1,4 +1,4 @@
-/* Jwangenda, petit serveur. Trois services, et aucun ne lit ce qu'il garde :
+/* Jwangenda, petit serveur, version 2 (26 décembre 2026). Trois services, et aucun ne lit ce qu'il garde :
    1. les rappels : l'adresse de notification d'un appareil et des heures. À l'heure dite, un signal vide part ; c'est le téléphone qui affiche le texte.
    2. la boîte : l'agenda d'une personne qui relie deux appareils, chiffré avant de partir. Le code qui l'ouvre ne vient jamais ici.
    3. le groupe : les heures occupées de chaque membre, chiffrées elles aussi. */
