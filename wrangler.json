@@ -3,17 +3,19 @@
   "main": "worker.js",
   "compatibility_date": "2026-09-01",
   "workers_dev": true,
-  "vars": { "SITE": "https://jwangenda.jwandji498.workers.dev/", "AUSSI": "https://jwandji498-beep.github.io/Jwangenda/" },
+  "vars": { "SITE": "https://jwangenda.jwandji498.workers.dev/", "AUSSI": "https://jwandji498-beep.github.io/Jwangenda/", "GOOGLE_ID": "" },
   "durable_objects": {
     "bindings": [
       { "name": "COFFRE", "class_name": "Coffre" },
       { "name": "APPAREIL", "class_name": "Appareil" },
       { "name": "BOITE", "class_name": "Boite" },
-      { "name": "GROUPE", "class_name": "Groupe" }
+      { "name": "GROUPE", "class_name": "Groupe" },
+      { "name": "COMPTE", "class_name": "Compte" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Coffre", "Appareil"] },
-    { "tag": "v2", "new_sqlite_classes": ["Boite", "Groupe"] }
+    { "tag": "v2", "new_sqlite_classes": ["Boite", "Groupe"] },
+    { "tag": "v3", "new_sqlite_classes": ["Compte"] }
   ]
 }
