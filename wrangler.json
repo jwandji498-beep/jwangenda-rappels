@@ -3,7 +3,7 @@
   "main": "worker.js",
   "compatibility_date": "2026-09-01",
   "workers_dev": true,
-  "vars": { "SITE": "https://jwangenda.jwandji498.workers.dev/", "AUSSI": "https://jwandji498-beep.github.io/Jwangenda/", "GOOGLE_ID": "" },
+  "vars": { "SITE": "https://jwangenda.jwandji498.workers.dev/", "AUSSI": "https://jwandji498-beep.github.io/Jwangenda/", "GOOGLE_ID": "112587828639-io0u2g5bpopklshbgipcmbkj0j6ud8m5.apps.googleusercontent.com" },
   "durable_objects": {
     "bindings": [
       { "name": "COFFRE", "class_name": "Coffre" },
