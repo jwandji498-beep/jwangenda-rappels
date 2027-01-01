@@ -1,4 +1,4 @@
-/* Jwangenda, petit serveur, version 5 (janvier 2027). Six services :
+/* Jwangenda, petit serveur, version 6 (janvier 2027). Six services :
    1. les rappels : l'adresse de notification d'un appareil et des heures. À l'heure dite, un signal vide part ; c'est le téléphone qui affiche le texte.
    2. la boîte : l'agenda d'une personne qui relie deux appareils, chiffré avant de partir. Le code qui l'ouvre ne vient jamais ici.
    3. le groupe : les heures occupées de chaque membre, chiffrées elles aussi.
@@ -135,7 +135,7 @@ const abonnementValide = (d, env) => adresseValide(d.adresse, env) && /^[\w-]{87
 /* Un groupe : une fiche chiffrée par membre, chacun ne peut changer que la sienne. Et son salon : les messages, les documents, qui s'en occupe.
    « sal » : ad : les responsables, e : la marque du mot d'entrée (vide : le lien suffit), x : ce mot, chiffré pour les membres,
              f : la fiche publique, fx : ses clés, chiffrées pour les responsables, o : le poids des documents, j : le jour et le numéro du premier message du jour */
-const MAX_FIL = 3000, MAX_MOT = 30000, MAX_DOC = 11e6, MORCEAU = 921600, PLACE_GROUPE = 1e8, PLACE_SEUL = 2e7, VIE_DOC = 120 * JOUR, VIE_VOIX = 30 * JOUR, APPEL_MAX = 6, PAR_JOUR = 3000, SONNE_MAX = 8; // huit téléphones par réveil : l'offre gratuite compte 10 ms de calcul à chaque fois
+const MAX_FIL = 3000, MAX_MOT = 30000, MAX_DOC = 11e6, MORCEAU = 921600, PLACE_GROUPE = 1e8, PLACE_SEUL = 2e7, VIE_DOC = 120 * JOUR, VIE_VOIX = 30 * JOUR, APPEL_MAX = 6, PAR_JOUR = 3000, SONNE_MAX = 8, VOIX_LOT = 3000, VOIX_GROUPE = 150000; // huit téléphones par réveil : l'offre gratuite compte 10 ms de calcul à chaque fois
 export class Groupe extends Freine {
   async lire(v, e) {
     if (this.trop(600)) return { s: 429 }; const n = await this.ctx.storage.get('v'); if (!n) return { s: 404 }; if (!await this.entre(e)) return { s: 403 }; if (n === v) return { s: 204 };
@@ -277,18 +277,18 @@ export class Groupe extends Freine {
     const [a, b] = Object.values(new WebSocketPair()); this.ctx.acceptWebSocket(b, ap ? [q, 'ap'] : [q]); b.serializeAttachment(ap ? { q, ap, t: Date.now() } : { q }); this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('p', 'o')); if (ap) await this.decrocher(b, q, ap); else this.crier({ a: 'la', l: this.presents() });
     return new Response(null, { status: 101, webSocket: a, headers: { 'Sec-WebSocket-Protocol': 'jw' } });
   }
-  webSocketMessage(w, x) { const o = this.fiche(w), n = Date.now(); if (o.ap) return this.passer(w, o, x); if (x !== 'e' || n - (o.e || 0) < 2000) return; w.serializeAttachment({ ...o, e: n }); this.crier({ a: 'e', q: o.q }, w); } // « e » : cette personne est en train d'écrire
+  webSocketMessage(w, x) { const o = this.fiche(w), n = Date.now(); if (o.ap) return typeof x === 'string' ? this.passer(w, o, x) : this.porter(w, o, x); if (x !== 'e' || n - (o.e || 0) < 2000) return; w.serializeAttachment({ ...o, e: n }); this.crier({ a: 'e', q: o.q }, w); } // « e » : cette personne est en train d'écrire
   webSocketClose(w, code) { if (this.fiche(w).ap) return this.raccrocher(w, code); try { w.close(code === 1005 || code === 1006 ? 1000 : code); } catch { } this.crier({ a: 'la', l: this.presents().filter(q => q !== this.de(w) || this.ctx.getWebSockets(q).some(z => z !== w && z.readyState === 1)) }, w); }
   webSocketError(w) { return this.webSocketClose(w, 1011); }
 
   /* ---------- Les appels ----------
      Une ligne à part par personne en appel (?ap=son numéro d'appel, 16 signes qu'elle garde si la ligne tombe et se rouvre). Le serveur dit qui est là et fait passer les présentations,
-     scellées avec la clé du groupe. La voix et l'image vont d'un téléphone à l'autre, chiffrées : elles ne passent jamais ici.
+     scellées avec la clé du groupe. La voix et l'image vont d'un téléphone à l'autre, chiffrées. Quand deux réseaux ne se trouvent pas, la voix seule passe par ici, scellée elle aussi : voir « porter ».
      « ap » : t le début, q qui a appelé, n combien de personnes au plus fort, s la dernière sonnerie, c où en est la sonnerie, p les lignes déjà venues, vide depuis quand la ligne de la dernière personne est tombée */
   vite() { return this.env.HOTE_ESSAI ? 20 : 1; }
   enAppel(sauf) { return this.ctx.getWebSockets('ap').filter(w => w !== sauf && w.readyState === 1); }
   async etatAppel(sauf) { const l = this.enAppel(sauf).map(w => this.fiche(w)).map(o => [o.ap, o.q]), x = l.length && await this.ctx.storage.get('ap'); return l.length ? { t: (x && x.t) || Date.now(), l } : 0; }
-  async direAppel(sauf) { const x = await this.etatAppel(sauf); this.crier({ a: 'ap', t: x ? x.t : 0, l: x ? x.l : [] }, sauf, 1); }
+  async direAppel(sauf) { const x = await this.etatAppel(sauf); this.crier({ a: 'ap', t: x ? x.t : 0, l: x ? x.l : [], vx: this.bv && this.bv.non ? 0 : 1 }, sauf, 1); } // vx : ce serveur sait porter la voix, et il lui en reste pour aujourd'hui
   async decrocher(w, q, ap) {
     const non = (o, c) => { try { w.send(JSON.stringify(o)); w.close(c, ''); } catch { } }; for (const z of this.enAppel(w)) { const o = this.fiche(z); if (o.ap !== ap) continue; if (o.q !== q) return non({ a: 'fini', d: 'pris' }, 4003); try { z.close(4010, ''); } catch { } } // la même personne qui revient : sa vieille ligne s'efface
     const l = this.enAppel(), n = Date.now(); if (l.length > APPEL_MAX) return non({ a: 'ap', plein: 1 }, 4009); let x = await this.ctx.storage.get('ap') || {}; if (x.t && l.length < 2 && !(x.vide && n - x.vide < 25000 / this.vite()) && !(x.p || []).includes(ap)) { await this.finir(x, x.vide || n); x = { s: x.s }; } const gens = new Set(l.map(z => this.de(z))).size, neuf = !x.t;
@@ -306,6 +306,20 @@ export class Groupe extends Freine {
   passer(w, o, x) { // { v : à qui, ou vide pour tout le monde, x : un mot scellé }
     if (typeof x !== 'string' || x.length > 60000 || this.trop(6000)) return; let d; try { d = JSON.parse(x); } catch { return; } if (!d || !/^[\w-]{20,}$/.test(d.x || '')) return; const m = JSON.stringify({ a: 'ap', de: o.ap, x: d.x }); for (const z of this.enAppel(w)) if (!d.v || this.fiche(z).ap === d.v) try { z.send(m); } catch { }
   }
+  /* La voix de secours. Un paquet : 1, pour combien de personnes, leurs numéros d'appel (8 octets chacun), puis la voix scellée. Il repart avec le numéro de qui parle à la place.
+     Rien n'est ouvert, rien n'est écrit. Quinze paquets par seconde au plus et par personne : la page en envoie huit, et rien pendant les silences */
+  porter(w, o, x) {
+    const v = new Uint8Array(x), n = v[1], de = 2 + n * 8, s = Math.floor(Date.now() / 2000); if (v[0] !== 1 || !(n > 0 && n < APPEL_MAX) || v.length < de + 37 || v.length > 6000) return;
+    const d = this.dv = this.dv || {}, k = d[o.ap] && d[o.ap].s === s ? d[o.ap] : d[o.ap] = { s, n: 0 }; if (++k.n > 30 || !this.billet()) return;
+    const hex = (a, i) => { let r = ''; for (let j = 0; j < 8; j++) r += (a[i + j] < 16 ? '0' : '') + a[i + j].toString(16); return r; }, vers = new Set(); for (let i = 0; i < n; i++) vers.add(hex(v, 2 + i * 8));
+    const m = new Uint8Array(9 + v.length - de); m[0] = 1; for (let i = 0; i < 8; i++) m[1 + i] = parseInt(o.ap.substr(i * 2, 2), 16); m.set(v.subarray(de), 9); for (const z of this.enAppel(w)) if (vers.has(this.fiche(z).ap)) try { z.send(m); } catch { }
+  }
+  /* L'offre gratuite compte les paquets : on en prend un lot à la fois dans la réserve du jour, celle du groupe puis celle de tout le monde. Plus rien : on le dit, et on redemande dix minutes après */
+  billet() {
+    const b = this.bv = this.bv || { n: 0 }, t = Date.now(); if (b.non) { if (t - b.non < 6e5 / this.vite()) return false; b.non = b.sec = 0; b.n = 0; }
+    if (b.sec && b.n <= 0) { b.non = t; this.ctx.waitUntil(this.direAppel()); return false; } if (b.n < 300 && !b.att && !b.sec) { b.att = 1; this.ctx.waitUntil(this.lot().then(ok => { b.att = 0; if (ok) b.n += VOIX_LOT; else b.sec = 1; }, () => { b.att = 0; })); } return --b.n > -300;
+  }
+  async lot() { const j = Math.floor(Date.now() / JOUR), p = await this.ctx.storage.get('voix') || {}, n = p.j === j ? p.n : 0; if (n + VOIX_LOT > VOIX_GROUPE || !await this.env.RESEAU.get(this.env.RESEAU.idFromName('tout')).voix(VOIX_LOT)) return false; await this.ctx.storage.put('voix', { j, n: n + VOIX_LOT }); return true; }
   /* Le téléphone des autres sonne une fois, tout de suite. Ça ne vaut que sur le moment : passé une minute, l'appel n'est plus livré */
   async appeler() {
     this.table(); const x = await this.ctx.storage.get('ap'); if (!x || !x.t || x.c == null) return false; const la = new Set(this.presents().concat(this.enAppel().map(w => this.de(w)), x.q)), l = this.sql('SELECT a,q,p,s FROM cloche WHERE a>? ORDER BY a LIMIT ?', x.c, SONNE_MAX); x.c = l.length === SONNE_MAX ? l[l.length - 1].a : null; await this.ctx.storage.put('ap', x);
@@ -324,7 +338,7 @@ export class Groupe extends Freine {
 /* ---------- Le réseau : une seule liste pour tous les campus ----------
    fiche : g : 'g' un groupe ouvert, 's' une annonce ; j : la marque de qui s'en occupe ; q : la marque de qui l'a écrite ; e : 0 visible, 1 cachée en attendant un regard, 2 retirée ; v : déjà regardée, tout va bien.
    Tant que le gardien n'a pas ouvert le réseau, personne d'autre que lui ne voit rien. */
-const PLACE_TOTALE = 35e8, MOTS_JOUR = 12000, RELAIS_JOUR = 120, RELAIS_MOIS = 1500, NEUVES_JOUR = 300, ATTENTE_MAX = 300, VIE_ANNONCE = 30 * JOUR, VIE_GROUPE = 400 * JOUR, CATS = { g: ['asso', 'cours', 'etude', 'sport', 'culture', 'autre'], s: ['log', 'tut', 'liv', 'cov', 'job', 'arr', 'evt', 'aut'] }, MOTIFS = ['arnaque', 'insulte', 'danger', 'faux', 'autre'];
+const PLACE_TOTALE = 35e8, MOTS_JOUR = 12000, RELAIS_JOUR = 120, RELAIS_MOIS = 1500, VOIX_JOUR = 400000, NEUVES_JOUR = 300, ATTENTE_MAX = 300, VIE_ANNONCE = 30 * JOUR, VIE_GROUPE = 400 * JOUR, CATS = { g: ['asso', 'cours', 'etude', 'sport', 'culture', 'autre'], s: ['log', 'tut', 'liv', 'cov', 'job', 'arr', 'evt', 'aut'] }, MOTIFS = ['arnaque', 'insulte', 'danger', 'faux', 'autre'];
 const VUE_FICHE = 'i,g,ca,pa,ct,cm,se,t,x,n,px,pk,nb,c,m,f', NUM = /^[\w-]{12}$/, CAMPUS = /^[a-z0-9][a-z0-9-]{1,59}$/;
 const propre = (v, n) => typeof v === 'string' ? v.replace(/[\u0000-\u0009\u000b-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, ' ').replace(/ {2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim().slice(0, n) : '', plat = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 export class Reseau extends Freine {
@@ -336,6 +350,7 @@ export class Reseau extends Freine {
   }
   sql(q, ...a) { return [...this.ctx.storage.sql.exec(q, ...a)]; }
   /* Le poids de tous les documents, et les messages du jour : au-delà, on refuse, pour que les agendas et les rappels de tout le monde continuent de marcher */
+  async voix(k) { const j = Math.floor(Date.now() / JOUR), p = await this.ctx.storage.get('voix') || {}, n = p.j === j ? p.n : 0; if (n + k > VOIX_JOUR) return false; await this.ctx.storage.put('voix', { j, n: n + k }); return true; } // vingt paquets comptent pour une demande : le jour le plus chargé en prend un cinquième
   async relais() { const d = new Date().toISOString(), j = d.slice(0, 10), m = d.slice(0, 7), p = await this.ctx.storage.get('relais') || {}, n = p.j === j ? p.n : 0, nm = p.m === m ? p.nm : 0; if (n >= RELAIS_JOUR || nm >= RELAIS_MOIS) return false; await this.ctx.storage.put('relais', { j, n: n + 1, m, nm: nm + 1 }); return true; } // le relais est gratuit jusqu'à un certain poids par mois : on s'arrête avant
   async place(o) { const n = Math.max(0, (await this.ctx.storage.get('octets') || 0) + o); if (o > 0 && n > PLACE_TOTALE) return false; await this.ctx.storage.put('octets', n); return true; }
   async passage(n) { const j = Math.floor(Date.now() / JOUR); if (!this.mots) this.mots = await this.ctx.storage.get('mots') || { j, n: 0 }; if (this.mots.j !== j) this.mots = { j, n: 0 }; this.mots.n += n; if (this.mots.n < MOTS_JOUR + 2000) await this.ctx.storage.put('mots', this.mots); return this.mots.n <= MOTS_JOUR; }
@@ -502,7 +517,7 @@ export default {
     const tetes = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Vary: 'Origin', ...(permis ? { 'Access-Control-Allow-Origin': origine, 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE', 'Access-Control-Allow-Headers': 'Content-Type, X-Jeton', 'Access-Control-Expose-Headers': 'X-N', 'Access-Control-Max-Age': '86400' } : {}) };
     const rep = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: tetes });
     if (req.method === 'OPTIONS') return new Response(null, { status: permis ? 204 : 403, headers: tetes });
-    if (req.method === 'GET' && chemin === '/') return rep({ service: 'Rappels de Jwangenda', etat: 'ok', version: env.RESEAU ? 5 : env.COMPTE ? 3 : 2, services: ['rappels', ...(env.BOITE && env.GROUPE ? ['boite', 'groupe'] : []), ...(env.COMPTE ? ['compte'] : []), ...(env.RESEAU ? ['salon', 'reseau', 'appel'] : [])], google: env.GOOGLE_ID || '' });
+    if (req.method === 'GET' && chemin === '/') return rep({ service: 'Rappels de Jwangenda', etat: 'ok', version: env.RESEAU ? 6 : env.COMPTE ? 3 : 2, services: ['rappels', ...(env.BOITE && env.GROUPE ? ['boite', 'groupe'] : []), ...(env.COMPTE ? ['compte'] : []), ...(env.RESEAU ? ['salon', 'reseau', 'appel'] : [])], google: env.GOOGLE_ID || '' });
     if (!permis) return rep({ erreur: 'origine' }, 403);
     try {
       if (chemin.startsWith('/compte/')) return await comptes(req, env, chemin, tetes);
