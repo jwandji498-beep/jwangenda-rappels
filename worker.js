@@ -1,4 +1,4 @@
-/* Jwangenda, petit serveur, version 6 (janvier 2027). Six services :
+/* Jwangenda, petit serveur, version 7 (janvier 2027). Six services :
    1. les rappels : l'adresse de notification d'un appareil et des heures. À l'heure dite, un signal vide part ; c'est le téléphone qui affiche le texte.
    2. la boîte : l'agenda d'une personne qui relie deux appareils, chiffré avant de partir. Le code qui l'ouvre ne vient jamais ici.
    3. le groupe : les heures occupées de chaque membre, chiffrées elles aussi.
@@ -135,7 +135,7 @@ const abonnementValide = (d, env) => adresseValide(d.adresse, env) && /^[\w-]{87
 /* Un groupe : une fiche chiffrée par membre, chacun ne peut changer que la sienne. Et son salon : les messages, les documents, qui s'en occupe.
    « sal » : ad : les responsables, e : la marque du mot d'entrée (vide : le lien suffit), x : ce mot, chiffré pour les membres,
              f : la fiche publique, fx : ses clés, chiffrées pour les responsables, o : le poids des documents, j : le jour et le numéro du premier message du jour */
-const MAX_FIL = 3000, MAX_MOT = 30000, MAX_DOC = 11e6, MORCEAU = 921600, PLACE_GROUPE = 1e8, PLACE_SEUL = 2e7, VIE_DOC = 120 * JOUR, VIE_VOIX = 30 * JOUR, APPEL_MAX = 6, PAR_JOUR = 3000, SONNE_MAX = 8, VOIX_LOT = 3000, VOIX_GROUPE = 150000; // huit téléphones par réveil : l'offre gratuite compte 10 ms de calcul à chaque fois
+const MAX_FIL = 3000, MAX_MOT = 30000, MAX_DOC = 11e6, MORCEAU = 921600, PLACE_GROUPE = 1e8, PLACE_SEUL = 2e7, VIE_DOC = 120 * JOUR, VIE_VOIX = 30 * JOUR, VIE_HABIT = 5 * 365 * JOUR, APPEL_MAX = 6, PAR_JOUR = 3000, SONNE_MAX = 8, VOIX_LOT = 3000, VOIX_GROUPE = 150000; // huit téléphones par réveil : l'offre gratuite compte 10 ms de calcul à chaque fois
 export class Groupe extends Freine {
   async lire(v, e) {
     if (this.trop(600)) return { s: 429 }; const n = await this.ctx.storage.get('v'); if (!n) return { s: 404 }; if (!await this.entre(e)) return { s: 403 }; if (n === v) return { s: 204 };
@@ -156,7 +156,7 @@ export class Groupe extends Freine {
   async sortir(l, mot) {
     await this.ctx.storage.delete(l.flatMap(q => ['f:' + q, 'l:' + q, 's:' + q])); this.couper(w => l.includes(this.de(w)), mot);
     const reste = await this.ctx.storage.list({ prefix: 'f:' }); if (!reste.size) return this.vider(); const m = await this.sal(), ad = m.ad.filter(q => reste.has('f:' + q));
-    this.table(); for (const q of l) this.sql('DELETE FROM cloche WHERE q=?', q); await this.ctx.storage.put('v', Math.max((await this.ctx.storage.get('v') || 0) + 1, Date.now()));
+    this.table(); for (const q of l) { this.sql('DELETE FROM cloche WHERE q=?', q); this.sql('DELETE FROM habit WHERE k=?', 'p:' + q); } await this.ctx.storage.put('v', Math.max((await this.ctx.storage.get('v') || 0) + 1, Date.now()));
     if (m.ad.length && !ad.length) ad.push([...reste].sort((x, y) => (x[1].n || 0) - (y[1].n || 0))[0][0].slice(2)); if (ad.join() !== m.ad.join()) { m.ad = ad; await this.garder(); }
     for (const q of l) await this.dire(2, q, mot); await this.compter(reste.size);
   }
@@ -164,9 +164,9 @@ export class Groupe extends Freine {
   async menage() {
     const vieux = [...await this.ctx.storage.list({ prefix: 'f:' })].filter(([, x]) => Date.now() - x.t > 90 * JOUR).map(([k]) => k.slice(2)); if (vieux.length) await this.sortir(vieux, 'sort'); if (!await this.ctx.storage.get('v')) return;
     const partis = [...await this.ctx.storage.list({ prefix: 'p:' })].filter(([, x]) => Date.now() - x.t > 90 * JOUR).map(([k]) => k); if (partis.length) await this.ctx.storage.delete(partis);
-    if (!await this.ctx.storage.get('sal')) return; await this.trier(); const f = this.sql('SELECT MIN(CASE WHEN v=1 THEN t+? ELSE t+? END) AS t FROM doc', VIE_VOIX, VIE_DOC)[0].t; if (f) await this.reveiller('menage', Math.max(Date.now() + JOUR / 24, f + 1000)); // le jour où le plus vieux document arrive au bout, on repasse
+    if (!await this.ctx.storage.get('sal')) return; await this.trier(); const f = this.sql('SELECT MIN(CASE WHEN v=1 THEN t+? WHEN v=2 THEN t+? ELSE t+? END) AS t FROM doc', VIE_VOIX, VIE_HABIT, VIE_DOC)[0].t; if (f) await this.reveiller('menage', Math.max(Date.now() + JOUR / 24, f + 1000)); // le jour où le plus vieux document arrive au bout, on repasse
   }
-  async trier() { this.table(); const n = Date.now(), l = this.sql('SELECT d FROM doc WHERE t<? OR (v=1 AND t<?) OR (ok=0 AND t<?) OR (t<? AND d NOT IN (SELECT d FROM fil WHERE d IS NOT NULL))', n - VIE_DOC, n - VIE_VOIX, n - JOUR / 12, n - JOUR).map(x => x.d); if (l.length) await this.jeter(l); }
+  async trier() { this.table(); const n = Date.now(), l = this.sql('SELECT d FROM doc WHERE (t<? AND v<>2) OR (v=1 AND t<?) OR (ok=0 AND t<?) OR (t<? AND d NOT IN (SELECT d FROM fil WHERE d IS NOT NULL) AND d NOT IN (SELECT d FROM habit WHERE d IS NOT NULL))', n - VIE_DOC, n - VIE_VOIX, n - JOUR / 12, n - JOUR).map(x => x.d); if (l.length) await this.jeter(l); }
   async vider() {
     const m = await this.sal(), r = this.env.RESEAU && this.env.RESEAU.get(this.env.RESEAU.idFromName('tout')); this.couper(() => true, 'dissous');
     await this.ctx.storage.deleteAlarm(); await this.ctx.storage.deleteAll(); this.m = this.gid = this.der = this.rel = null; this.pret = false; if (r) { if (m.o) await r.place(-m.o); if (m.f) await r.enlever(m.f); }
@@ -184,7 +184,8 @@ export class Groupe extends Freine {
   sql(q, ...a) { return [...this.ctx.storage.sql.exec(q, ...a)]; }
   table() {
     if (this.pret) return; this.pret = true; this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS fil (i INTEGER PRIMARY KEY, q TEXT, t INTEGER, g INTEGER, x TEXT, d TEXT, c TEXT);
-      CREATE TABLE IF NOT EXISTS doc (d TEXT PRIMARY KEY, q TEXT, t INTEGER, n INTEGER, o INTEGER, ok INTEGER, v INTEGER) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS morceau (k TEXT PRIMARY KEY, x BLOB); CREATE TABLE IF NOT EXISTS cloche (a TEXT PRIMARY KEY, q TEXT, p TEXT, s TEXT) WITHOUT ROWID`);
+      CREATE TABLE IF NOT EXISTS doc (d TEXT PRIMARY KEY, q TEXT, t INTEGER, n INTEGER, o INTEGER, ok INTEGER, v INTEGER) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS morceau (k TEXT PRIMARY KEY, x BLOB); CREATE TABLE IF NOT EXISTS cloche (a TEXT PRIMARY KEY, q TEXT, p TEXT, s TEXT) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS habit (k TEXT PRIMARY KEY, v INTEGER, x TEXT, d TEXT) WITHOUT ROWID`);
   }
   async sal() { if (this.m) return this.m; this.lecture = this.lecture || this.ctx.storage.get('sal'); const x = await this.lecture; this.lecture = null; return this.m = this.m || Object.assign({ ad: [], e: '', x: '', f: '', fx: '', o: 0, j: null }, x); } // une seule copie en mémoire, même si deux demandes la lisent en même temps
   garder() { return this.ctx.storage.put('sal', this.m); }
@@ -213,7 +214,7 @@ export class Groupe extends Freine {
     if (!this.gid) { this.gid = gid; if (!await this.ctx.storage.get('gid')) await this.ctx.storage.put('gid', gid); } // l'objet ne connaît pas son propre nom : il lui en faut un pour dire au téléphone de quel groupe il parle
     const m = await this.sal(), chef = m.ad.includes(d.m), q = d.m, ent = v => Math.max(0, Math.floor(+v) || 0);
     switch (d.a) {
-      case 'etat': { const lu = await this.ctx.storage.get('l:' + q) || 0; return { s: 200, der: this.dernier(), lu, nb: this.sql('SELECT COUNT(*) AS n FROM (SELECT 1 FROM fil WHERE i>? AND g=0 AND x IS NOT NULL AND q<>? LIMIT 100)', lu, q)[0].n, v: await this.ctx.storage.get('v'), ad: m.ad, x: m.x, f: m.f, o: m.o, max: PLACE_GROUPE, ...(chef ? { fx: m.fx } : {}), la: this.presents(), ap: await this.etatAppel(), cl: this.sql('SELECT 1 FROM cloche WHERE a=?', String(d.adresse || '')).length }; }
+      case 'etat': { const lu = await this.ctx.storage.get('l:' + q) || 0; return { s: 200, der: this.dernier(), lu, nb: this.sql('SELECT COUNT(*) AS n FROM (SELECT 1 FROM fil WHERE i>? AND g=0 AND x IS NOT NULL AND q<>? LIMIT 100)', lu, q)[0].n, v: await this.ctx.storage.get('v'), ad: m.ad, x: m.x, f: m.f, o: m.o, max: PLACE_GROUPE, hv: this.sql('SELECT MAX(v) AS v FROM habit')[0].v || 0, ...(chef ? { fx: m.fx } : {}), la: this.presents(), ap: await this.etatAppel(), cl: this.sql('SELECT 1 FROM cloche WHERE a=?', String(d.adresse || '')).length }; }
       case 'fil': { const l = d.av ? this.sql('SELECT i,q,t,g,x,d FROM fil WHERE i<? ORDER BY i DESC LIMIT 60', ent(d.av)).reverse() : ent(d.ap) ? this.sql('SELECT i,q,t,g,x,d FROM fil WHERE i>? ORDER BY i LIMIT 200', ent(d.ap)) : this.sql('SELECT i,q,t,g,x,d FROM fil ORDER BY i DESC LIMIT 60').reverse(); return { s: 200, l, der: this.dernier() }; }
       case 'gens': { const dep = ent(d.dep), f = {}, ids = []; (await this.ctx.storage.list({ prefix: 'f:' })).forEach((x, k) => { ids.push(k.slice(2)); if ((x.v || x.t) > dep) f[k.slice(2)] = { t: x.t, x: b64(x.x) }; }); return { s: 200, v: await this.ctx.storage.get('v'), ids, f }; }
       case 'lu': { const i = Math.min(ent(d.i), this.dernier()), a = await this.ctx.storage.get('l:' + q) || 0; if (i > a) { await this.ctx.storage.put('l:' + q, i); for (const w of this.ctx.getWebSockets(q)) try { w.send(JSON.stringify({ a: 'lu', i })); } catch { } } return { s: 200 }; }
@@ -221,6 +222,8 @@ export class Groupe extends Freine {
       case 'oter': { const x = this.sql('SELECT i,q,d,g,x FROM fil WHERE i=?', ent(d.i))[0]; if (!x || x.g !== 0 || x.x === null) return { s: 200 }; if (x.q !== q && !chef) return { s: 403 }; this.sql('UPDATE fil SET x=NULL, d=NULL WHERE i=?', x.i); if (x.d) await this.jeter([x.d]); await this.dire(3, q, String(x.i)); return { s: 200 }; }
       case 'cloche': { this.sql('DELETE FROM cloche WHERE a=?', String(d.adresse).slice(0, 1200)); if (d.non) return { s: 200 }; if (!abonnementValide(d, this.env)) return { s: 400 }; if (this.sql('SELECT COUNT(*) AS n FROM cloche WHERE q=?', q)[0].n >= 6) this.sql('DELETE FROM cloche WHERE a=(SELECT a FROM cloche WHERE q=? LIMIT 1)', q); this.sql('INSERT INTO cloche (a,q,p,s) VALUES (?,?,?,?)', d.adresse, q, d.p, d.s); return { s: 200 }; }
       case 'relais': return { s: 200, l: await this.relais() };
+      case 'habit': { const l = this.sql('SELECT k,v,x,d FROM habit WHERE v>? ORDER BY v LIMIT 60', ent(d.de)); return { s: 200, l, reste: l.length === 60 }; }
+      case 'parer': return this.parer(q, d);
       case 'prendre': if (m.ad.length) return { s: 409 }; m.ad = [q]; await this.garder(); await this.dire(2, q, 'resp'); return { s: 200 };
     }
     if (!chef) return { s: 403 }; const qui = /^[0-9a-f]{16}$/.test(d.q || '') && await this.ctx.storage.get('f:' + d.q) ? d.q : '', marque = /^[\w-]{43}$/.test(d.he || '') && /^[\w-]{40,400}$/.test(d.x || '');
@@ -232,6 +235,15 @@ export class Groupe extends Freine {
       case 'dissoudre': await this.vider(); return { s: 200 };
     }
     return { s: 400 };
+  }
+  /* L'habit du groupe. « h » : sa photo, sa couleur et son fond, que tout le monde peut changer ; « p:<membre> » : le portrait d'une personne, qu'elle seule peut changer.
+     Tout est scellé. La grande photo du fond voyage comme un document (v : 2), et reste tant que l'habit en parle */
+  async parer(q, d) {
+    const k = d.k === 'h' ? 'h' : d.k === 'p' ? 'p:' + q : '', x = d.x || '', ph = k === 'h' && d.d ? String(d.d) : ''; if (!k || typeof x !== 'string' || x.length > (k === 'h' ? 40000 : 16000) || (x && !/^[\w-]{40,}$/.test(x))) return { s: 400 };
+    const h = this.hab = this.hab || {}, hr = Math.floor(Date.now() / 36e5); if (h.h !== hr) { h.h = hr; h.n = {}; } if ((h.n[q] = (h.n[q] || 0) + 1) > (this.env.HOTE_ESSAI ? 400 : 30)) return { s: 429 };
+    const la = this.sql('SELECT d FROM habit WHERE k=?', k)[0]; if (ph) { const z = this.sql('SELECT q,ok,v FROM doc WHERE d=?', ph)[0]; if (!z || !z.ok || z.v !== 2 || (z.q !== q && !(la && la.d === ph))) return { s: 400 }; }
+    const v = Math.max((this.sql('SELECT MAX(v) AS v FROM habit')[0].v || 0) + 1, Date.now()); if (!x) { if (!la) return { s: 200, v: 0 }; } this.sql('INSERT OR REPLACE INTO habit (k,v,x,d) VALUES (?,?,?,?)', k, v, x, ph || null); // un habit vide reste écrit : les autres apprennent qu'il a été retiré
+    if (la && la.d && la.d !== ph) await this.jeter([la.d]); this.crier({ a: 'habit', l: [{ k, v, x, d: ph || undefined }] }); return { s: 200, v };
   }
   async mot(q, d, m) {
     if (typeof d.x !== 'string' || !/^[\w-]{40,}$/.test(d.x) || d.x.length > MAX_MOT || !/^[\w-]{8,24}$/.test(d.c || '')) return { s: 400 };
@@ -251,7 +263,7 @@ export class Groupe extends Freine {
   async poser(d, x, ip) {
     const q = d.m, n = d.n, i = d.i, tout = this.env.RESEAU.get(this.env.RESEAU.idFromName('tout')), voir = () => this.sql('SELECT q,n,o,ok FROM doc WHERE d=?', d.d)[0]; if (!(n > i && n <= 14) || n % 1 || !(d.o > 0) || d.o % 1 || x.length > MORCEAU || !x.length) return { s: 400 }; if (d.o > MAX_DOC) return { s: 413 };
     let c = voir(); if (!c) {
-      await this.trier(); const seul = (await this.ctx.storage.list({ prefix: 'f:', limit: 2 })).size < 2, m = await this.sal(); if (m.o + d.o > (seul ? PLACE_SEUL : PLACE_GROUPE)) return { s: 507, plein: 'groupe' }; const voix = d.v === 1 ? 1 : 0; if (this.sql('SELECT COUNT(*) AS n FROM doc WHERE q=? AND t>? AND v=?', q, Date.now() - JOUR, voix)[0].n >= (voix ? 200 : 40)) return { s: 429 };
+      await this.trier(); const seul = (await this.ctx.storage.list({ prefix: 'f:', limit: 2 })).size < 2, m = await this.sal(); if (m.o + d.o > (seul ? PLACE_SEUL : PLACE_GROUPE)) return { s: 507, plein: 'groupe' }; const voix = d.v === 1 || d.v === 2 ? d.v : 0; if (voix === 2 && d.o > 1.5e6) return { s: 413 }; if (this.sql('SELECT COUNT(*) AS n FROM doc WHERE q=? AND t>? AND v=?', q, Date.now() - JOUR, voix)[0].n >= [40, 200, 20][voix]) return { s: 429 };
       if (!await this.env.COMPTE.get(this.env.COMPTE.idFromName(ip)).peser(d.o)) return { s: 429 }; if (!await tout.place(d.o)) return { s: 507, plein: 'tout' };
       c = voir(); if (c) await tout.place(-d.o); else { m.o += d.o; await this.garder(); this.sql('INSERT INTO doc (d,q,t,n,o,ok,v) VALUES (?,?,?,?,?,0,?)', d.d, q, Date.now(), n, d.o, voix); c = voir(); } // deux morceaux arrivés ensemble : on ne compte le document qu'une fois
     }
@@ -517,7 +529,7 @@ export default {
     const tetes = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', Vary: 'Origin', ...(permis ? { 'Access-Control-Allow-Origin': origine, 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE', 'Access-Control-Allow-Headers': 'Content-Type, X-Jeton', 'Access-Control-Expose-Headers': 'X-N', 'Access-Control-Max-Age': '86400' } : {}) };
     const rep = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: tetes });
     if (req.method === 'OPTIONS') return new Response(null, { status: permis ? 204 : 403, headers: tetes });
-    if (req.method === 'GET' && chemin === '/') return rep({ service: 'Rappels de Jwangenda', etat: 'ok', version: env.RESEAU ? 6 : env.COMPTE ? 3 : 2, services: ['rappels', ...(env.BOITE && env.GROUPE ? ['boite', 'groupe'] : []), ...(env.COMPTE ? ['compte'] : []), ...(env.RESEAU ? ['salon', 'reseau', 'appel'] : [])], google: env.GOOGLE_ID || '' });
+    if (req.method === 'GET' && chemin === '/') return rep({ service: 'Rappels de Jwangenda', etat: 'ok', version: env.RESEAU ? 7 : env.COMPTE ? 3 : 2, services: ['rappels', ...(env.BOITE && env.GROUPE ? ['boite', 'groupe'] : []), ...(env.COMPTE ? ['compte'] : []), ...(env.RESEAU ? ['salon', 'reseau', 'appel', 'habit'] : [])], google: env.GOOGLE_ID || '' });
     if (!permis) return rep({ erreur: 'origine' }, 403);
     try {
       if (chemin.startsWith('/compte/')) return await comptes(req, env, chemin, tetes);
